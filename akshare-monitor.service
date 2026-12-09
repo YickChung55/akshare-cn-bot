@@ -1,0 +1,17 @@
+#cat /etc/systemd/system/akshare-monitor.service
+[Unit]
+Description=AKShare A-Share & HK Index/ETF Alert Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+EnvironmentFile=/home/ubuntu/akshare_monitor.env
+ExecStart=/home/ubuntu/akshare-venv/bin/python3 /home/ubuntu/akshare_alert_monitor.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
