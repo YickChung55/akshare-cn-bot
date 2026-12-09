@@ -64,11 +64,60 @@ def _to_sina_symbol(code: str) -> str:
     c = str(code).strip()
     if c in SINA_INDEX_OVERRIDES:
         return SINA_INDEX_OVERRIDES[c]
-    if c.startswith(("sh", "sz", "SH", "SZ")):
-        return c.lower()
+    if c.upper() == "HSTECH" or c.upper() == "HKHSTECH":
+        return "hkHSTECH"
+    if c.startswith(("sh", "sz", "hk", "SH", "SZ", "HK")):
+        return c.lower() if not c.startswith(("hk", "HK")) else "hk" + c[2:]
     if c.startswith(("5", "6", "9")):
         return f"sh{c}"
     return f"sz{c}"
+
+
+def _fetch_tencent_quotes(symbols: List[str]) -> Dict[str, dict]:
+    """通过腾讯实时行情接口批量拉取盘中最新价、昨收、涨跌幅与时间戳"""
+    if not symbols:
+        return {}
+    out: Dict[str, dict] = {}
+    url = "https://qt.gtimg.cn/q=" + ",".join(symbols)
+    try:
+        resp = requests.get(url, timeout=10)
+        resp.raise_for_status()
+        resp.encoding = "gbk"
+        for line in resp.text.strip().splitlines():
+            if "=" not in line or not line.strip().endswith(";"):
+                continue
+            left, right = line.split("=", 1)
+            sym_key = left.replace("v_", "").strip()
+            raw_val = right.strip().strip(";").strip('"')
+            parts = raw_val.split("~")
+            if len(parts) < 33:
+                continue
+            # parts[2]: 名称, parts[3]: 最新价, parts[4]: 昨收, parts[30]: 时间戳(YYYYMMDDHHMMSS), parts[32]: 涨跌幅(%)
+            price = float(parts[3]) if parts[3] not in ("", "0.00") else None
+            prev_close = float(parts[4]) if parts[4] not in ("", "0.00") else None
+            pct: Optional[float] = None
+            if parts[32] not in ("",):
+                try:
+                    pct = float(parts[32])
+                except ValueError:
+                    pct = None
+            if pct is None and price is not None and prev_close:
+                pct = (price - prev_close) / prev_close * 100.0
+            ts_raw = parts[30].strip()
+            quote_time = ""
+            if len(ts_raw) >= 14 and ts_raw[:14].isdigit():
+                quote_time = f"{ts_raw[0:4]}-{ts_raw[4:6]}-{ts_raw[6:8]} {ts_raw[8:10]}:{ts_raw[10:12]}:{ts_raw[12:14]}"
+            elif len(ts_raw) >= 8 and ts_raw[:8].isdigit():
+                quote_time = f"{ts_raw[0:4]}-{ts_raw[4:6]}-{ts_raw[6:8]}"
+            out[sym_key] = {
+                "name": parts[2].strip(),
+                "price": price,
+                "pct": pct,
+                "quote_time": quote_time,
+            }
+    except Exception as exc:
+        logger.warning("腾讯实时行情接口拉取失败: %s", exc)
+    return out
 
 
 def send_telegram_message(text: str, chat_id: Optional[str] = None, reply_to_message_id: Optional[int] = None) -> bool:
@@ -140,19 +189,26 @@ def _extract_spot_rows(df: Optional[pd.DataFrame], targets: Dict[str, str], uppe
                 "code": code,
                 "price": float(row[price_col]) if price_col and pd.notna(row[price_col]) else None,
                 "pct": float(row[pct_col]) if pd.notna(row[pct_col]) else None,
+                "quote_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
     return results
 
 
 def fetch_a_share_indices() -> Dict[str, dict]:
+    """优先拉取盘中实时行情（腾讯实时 -> AKShare 新浪实时 -> 东财实时）"""
     results: Dict[str, dict] = {}
-    if ENABLE_EM:
-        for sym in ("上证系列指数", "深证系列指数"):
-            try:
-                df = ak.index_zh_spot_em(symbol=sym)
-                results.update(_extract_spot_rows(df, A_SHARE_INDICES))
-            except Exception as exc:
-                logger.warning("index_zh_spot_em(%s) 失败: %s", sym, exc)
+
+    sym_to_target = {_to_sina_symbol(code): (code, label) for code, label in A_SHARE_INDICES.items()}
+    qq_res = _fetch_tencent_quotes(list(sym_to_target.keys()))
+    for sym, (code, label) in sym_to_target.items():
+        q = qq_res.get(sym)
+        if q and q.get("pct") is not None:
+            results[label] = {
+                "code": code,
+                "price": q.get("price"),
+                "pct": q.get("pct"),
+                "quote_time": q.get("quote_time", ""),
+            }
 
     if len(results) < len(A_SHARE_INDICES):
         try:
@@ -165,57 +221,80 @@ def fetch_a_share_indices() -> Dict[str, dict]:
         except Exception as exc:
             logger.warning("index_zh_spot_sina 拉取失败: %s", exc)
 
-    for code, label in A_SHARE_INDICES.items():
-        if label not in results or results[label].get("pct") is None:
-            sina_sym = _to_sina_symbol(code)
+    if ENABLE_EM and len(results) < len(A_SHARE_INDICES):
+        for sym in ("上证系列指数", "深证系列指数"):
             try:
-                df_d = ak.index_zh_daily_sina(symbol=sina_sym)
-                parsed = _calc_pct_from_sina_hist(df_d)
-                if parsed:
-                    results[label] = {"code": code, **parsed}
+                df = ak.index_zh_spot_em(symbol=sym)
+                em_res = _extract_spot_rows(df, A_SHARE_INDICES)
+                for label, info in em_res.items():
+                    if label not in results or results[label].get("pct") is None:
+                        results[label] = info
             except Exception as exc:
-                logger.warning("index_zh_daily_sina(%s) 失败: %s", sina_sym, exc)
+                logger.warning("index_zh_spot_em(%s) 失败: %s", sym, exc)
 
     return results
 
 
-def _calc_pct_from_sina_hist(df: Optional[pd.DataFrame]) -> Optional[dict]:
-    if df is None or df.empty or "close" not in df.columns:
-        return None
-    closes = pd.to_numeric(df["close"], errors="coerce").dropna()
-    if len(closes) < 2:
-        return None
-    last_close = float(closes.iloc[-1])
-    prev_close = float(closes.iloc[-2])
-    if prev_close == 0:
-        return None
-    pct = (last_close - prev_close) / prev_close * 100.0
-    return {"price": last_close, "pct": pct}
-
-
 def fetch_etf_quotes() -> Dict[str, dict]:
+    """拉取场内 ETF 盘中实时行情（优先腾讯实时 -> AKShare ETF 实时）"""
     results: Dict[str, dict] = {}
+    sym_to_item = {}
     for item in ETF_TARGETS:
-        code = item["code"]
-        name = item["name"]
-        sina_sym = item.get("sina_symbol") or _to_sina_symbol(code)
+        sym = item.get("sina_symbol") or _to_sina_symbol(item["code"])
+        sym_to_item[sym] = item
+
+    qq_res = _fetch_tencent_quotes(list(sym_to_item.keys()))
+    for sym, item in sym_to_item.items():
+        q = qq_res.get(sym)
+        if q and q.get("pct") is not None:
+            results[item["name"]] = {
+                "code": item["code"],
+                "linked_key": item.get("linked_threshold_key"),
+                "price": q.get("price"),
+                "pct": q.get("pct"),
+                "quote_time": q.get("quote_time", ""),
+            }
+
+    if len(results) < len(ETF_TARGETS):
         try:
-            df = ak.fund_etf_hist_sina(symbol=sina_sym)
-            parsed = _calc_pct_from_sina_hist(df)
-            if parsed:
-                results[name] = {
-                    "code": code,
-                    "linked_key": item.get("linked_threshold_key"),
-                    **parsed,
-                }
-                continue
+            df_etf = ak.fund_etf_category_sina(symbol="ETF基金")
+            target_map = {item["code"]: item["name"] for item in ETF_TARGETS}
+            meta_map = {item["name"]: item for item in ETF_TARGETS}
+            sina_etf = _extract_spot_rows(df_etf, target_map)
+            for name, info in sina_etf.items():
+                if name not in results or results[name].get("pct") is None:
+                    results[name] = {
+                        **info,
+                        "linked_key": meta_map[name].get("linked_threshold_key"),
+                    }
         except Exception as exc:
-            logger.warning("fund_etf_hist_sina(%s) 失败: %s", sina_sym, exc)
-        logger.error("拉取 ETF %s (%s) 行情失败", name, code)
+            logger.warning("fund_etf_category_sina 拉取失败: %s", exc)
+
     return results
 
 
 def fetch_hk_indices() -> Dict[str, dict]:
+    """拉取港股指数盘中实时行情（优先腾讯实时 -> AKShare 新浪港股实时 -> 东财港股实时）"""
+    qq_res = _fetch_tencent_quotes(["hkHSTECH"])
+    q = qq_res.get("hkHSTECH")
+    if q and q.get("pct") is not None:
+        return {
+            "恒生科技": {
+                "code": "HSTECH",
+                "price": q.get("price"),
+                "pct": q.get("pct"),
+                "quote_time": q.get("quote_time", ""),
+            }
+        }
+
+    try:
+        df_sina = ak.index_hk_spot_sina()
+        res = _extract_spot_rows(df_sina, HK_INDICES, upper_code=True)
+        if res:
+            return res
+    except Exception as exc:
+        logger.warning("index_hk_spot_sina 拉取失败: %s", exc)
+
     if ENABLE_EM:
         try:
             df = ak.index_hk_spot_em()
@@ -225,30 +304,25 @@ def fetch_hk_indices() -> Dict[str, dict]:
         except Exception as exc:
             logger.warning("index_hk_spot_em 失败: %s", exc)
 
-    try:
-        df_sina = ak.index_hk_spot_sina()
-        res = _extract_spot_rows(df_sina, HK_INDICES, upper_code=True)
-        if res:
-            return res
-    except Exception as exc:
-        logger.error("index_hk_spot_sina 拉取失败: %s", exc)
     return {}
 
 
 def fetch_a_share_stocks(stock_codes: List[str]) -> Dict[str, dict]:
+    """拉取 A 股自选个股盘中实时行情（预留接口）"""
     if not stock_codes:
         return {}
     results: Dict[str, dict] = {}
-    for code in stock_codes:
-        c = str(code).strip()
-        sina_sym = _to_sina_symbol(c)
-        try:
-            df = ak.stock_zh_a_daily(symbol=sina_sym, adjust="")
-            parsed = _calc_pct_from_sina_hist(df)
-            if parsed:
-                results[c] = {"name": c, **parsed}
-        except Exception as exc:
-            logger.warning("stock_zh_a_daily(%s) 失败: %s", sina_sym, exc)
+    sym_to_code = {_to_sina_symbol(c): str(c).strip() for c in stock_codes}
+    qq_res = _fetch_tencent_quotes(list(sym_to_code.keys()))
+    for sym, code in sym_to_code.items():
+        q = qq_res.get(sym)
+        if q and q.get("pct") is not None:
+            results[code] = {
+                "name": q.get("name") or code,
+                "price": q.get("price"),
+                "pct": q.get("pct"),
+                "quote_time": q.get("quote_time", ""),
+            }
     return results
 
 
@@ -263,7 +337,17 @@ def collect_market_data() -> Tuple[Dict[str, dict], Dict[str, dict], Dict[str, d
 
 def format_snapshot_report(all_indices: Dict[str, dict], etfs: Dict[str, dict], stocks: Dict[str, dict]) -> str:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    lines = [f"📊 <b>[A股/港股] 实时行情快照</b>（{now_str}）\n"]
+    quote_times = []
+    for d in (all_indices, etfs, stocks):
+        for v in d.values():
+            if v.get("quote_time"):
+                quote_times.append(v["quote_time"])
+    latest_qtime = max(quote_times) if quote_times else now_str
+
+    lines = [
+        f"📊 <b>[A股/港股] 盘中实时行情快照</b>",
+        f"行情时间：<code>{latest_qtime}</code> | 推送时间：<code>{now_str}</code>\n",
+    ]
 
     lines.append("<b>【核心指数】</b>")
     for name in ("上证指数", "深证成指", "科创50", "恒生科技"):
@@ -335,6 +419,13 @@ def evaluate_and_notify(force_test_msg: bool = False) -> None:
                 )
 
     summary_parts = []
+    quote_times = []
+    for d in (all_indices, etfs, stocks):
+        for v in d.values():
+            if v.get("quote_time"):
+                quote_times.append(v["quote_time"])
+    latest_qtime = max(quote_times) if quote_times else "未知时间"
+
     for k, v in all_indices.items():
         if v.get("pct") is not None:
             summary_parts.append(f"{k}:{v['pct']:+.2f}%")
@@ -342,9 +433,9 @@ def evaluate_and_notify(force_test_msg: bool = False) -> None:
         if v.get("pct") is not None:
             summary_parts.append(f"{k}:{v['pct']:+.2f}%")
     if summary_parts:
-        logger.info("行情快照 -> %s", " | ".join(summary_parts))
+        logger.info("行情快照 [%s] -> %s", latest_qtime, " | ".join(summary_parts))
     else:
-        logger.warning("本次未获取到任何有效行情字段，请检查网络或 AKShare 接口状态")
+        logger.warning("本次未获取到任何有效行情字段，请检查网络或行情接口状态")
 
     if force_test_msg:
         send_telegram_message(format_snapshot_report(all_indices, etfs, stocks))
@@ -363,15 +454,12 @@ def telegram_command_listener() -> None:
         return
 
     bot_username = get_bot_username() or "AsharesETF_bot"
-    if bot_username.lower() != "ashares etf_bot".replace(" ", ""):
-        bot_username = "AsharesETF_bot"
     mention_tag = f"@{bot_username.lower()}" if bot_username else ""
     logger.info("启动 Telegram 指令监听线程（Bot: %s）", mention_tag or "未知")
 
     offset = 0
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/getUpdates"
 
-    # 启动时先跳过历史积压未读消息，只响应启动后的新指令
     try:
         init_resp = requests.get(url, params={"timeout": 1, "offset": -1}, timeout=10).json()
         if init_resp.get("ok") and init_resp.get("result"):
@@ -403,18 +491,16 @@ def telegram_command_listener() -> None:
                 text_lower = text.lower()
                 msg_id = msg.get("message_id")
 
-                # 仅响应配置的群组（或私聊）
                 if TG_CHAT_ID and chat_id != str(TG_CHAT_ID).strip() and chat_type != "private":
                     continue
 
-                # 群聊必须明确 @当前机器人 或使用 /cmd@当前机器人，避免和同群其他机器人冲突
                 is_mentioned = bool(mention_tag and mention_tag in text_lower)
                 if chat_type != "private" and not is_mentioned:
                     continue
 
                 cleaned = text_lower.replace(mention_tag, "").strip() if mention_tag else text_lower
                 if chat_type != "private" or cleaned in ("", "/now", "now", "/status", "status", "行情", "查询", "快照", "/start", "/help"):
-                    logger.info("收到主动查询指令（chat=%s, text=%s），正在拉取快照...", chat_id, text)
+                    logger.info("收到主动查询指令（chat=%s, text=%s），正在拉取实时快照...", chat_id, text)
                     all_indices, etfs, stocks = collect_market_data()
                     report = format_snapshot_report(all_indices, etfs, stocks)
                     send_telegram_message(report, chat_id=chat_id, reply_to_message_id=msg_id)
